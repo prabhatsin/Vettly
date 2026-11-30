@@ -1,0 +1,128 @@
+TOP 3 CHANGES TO MAKE THIS A NEAR-PRODUCTION SYSTEM
+====================================================
+
+Checked against the code at commit 3b29b77 (2026-12-01).
+The full gap list is in ../PRODUCTION_READINESS.md. This file picks the 3 that matter most.
+Item IDs in [brackets] match that file.
+
+Why these 3: the backend design is already good (service-layer authz, Redis Lua state
+machine, reliable scoring queue, idempotent payments). What is missing is
+  (1) trusting the interview record,
+  (2) closing the obvious security holes, and
+  (3) being able to ship and run it safely.
+Everything else (UI for hiring flow, evals, bias audits, voice latency tuning) builds on these.
+
+
+----------------------------------------------------------------------
+1. MAKE THE INTERVIEW RECORD TRUSTWORTHY  (data integrity)   Effort: ~1 week
+----------------------------------------------------------------------
+The interview transcript and score are the product. Right now they can be lost,
+overwritten, or wrong.
+
+Problems found in code:
+  [R1] A rejoin wipes the earlier transcript.
+       api/app/repositories/transcript.py:15  replace_for_application() runs DELETE then INSERT.
+       agent/interviewer.py:343  only posts session.history, which holds just the current session.
+       -> If a call drops and the candidate rejoins, the first half of the interview is gone.
+  [S5] Candidates can retake the interview without limit.
+       api/app/routers/applications.py  interview_token() does not check application.status
+       or job.is_active. A retake after scoring/shortlist/offer overwrites the evidence.
+  [R2] Dropped / degraded interviews are never scored.
+       agent/interviewer.py:256-270  "ended" is only true via Redis state. No sweeper picks
+       up the rest, so the application is stuck in "interviewed" forever.
+  [R7] Status becomes "scored" before scoring finishes.
+       api/app/services/scoring_runner.py  system_advance(..., scored) runs before
+       score_interview(). A failed run still shows as "scored".
+  [R10] The agent's transcript POST has no retry. If the API is down, the transcript is lost.
+
+TODO:
+  [ ] Add an interview_sessions table (id = LiveKit job id, application_id, started_at,
+      ended_at, ended_reason, notes JSONB, summaries JSONB, consent_at).
+  [ ] Add session_id to transcript_entries. Make the save idempotent per
+      (application_id, session_id) instead of delete-all. Scoring and replay merge sessions by time.
+  [ ] Gate /interview-token: allow only when status == applied (or interviewed with an
+      unfinished Redis state) and the job is active. Add a max-attempts count.
+  [ ] Hide "Start interview" / "Start again" in the web UI unless the API would allow it [U2].
+  [ ] Move the "scored" status change to after the report is saved with status="done".
+  [ ] Add a sweeper job in api/app/worker.py: interviewed + no live session for N minutes
+      -> enqueue scoring with reason=abandoned.
+  [ ] Retry the agent's transcript POST 3-5 times with backoff. On final failure, park the
+      payload in Redis (transcript:pending:{id}) for a replay job.
+  [ ] Persist notes and summaries from Redis (6 h TTL today) into interview_sessions [R3].
+
+
+----------------------------------------------------------------------
+2. SECURITY HARDENING  (close the holes a reviewer will find first)   Effort: ~3-4 days
+----------------------------------------------------------------------
+Problems found in code:
+  [S1] Candidate PII is in git: 15 resume PDFs in api/uploads/ and agent/agent.log
+       (raw candidate speech). .gitignore excludes neither.
+  [S2] /fake-provider/intents/{id}/confirm has no auth and is always mounted
+       (api/app/main.py, last line). Anyone with an intent id can mark a payment paid.
+  [S3] payment_webhook_secret defaults to "dev-webhook-secret" (api/app/config.py:35).
+  [S4] No rate limiting anywhere. /auth/login, /auth/register, /interview-token,
+       /rescore and /matches/recompute are open to brute force and cost abuse
+       (each one can trigger Gemini calls).
+  [S6] JWT is kept in localStorage with no refresh, logout or revocation.
+
+TODO:
+  [ ] git rm --cached -r api/uploads agent/agent.log. Add api/uploads/ and *.log to
+      .gitignore. Rewrite history with git filter-repo before any public push. Keep one
+      synthetic test PDF under api/tests/fixtures/.
+  [ ] Add an ENV setting (dev / staging / prod) to config.py. Mount fake_provider only
+      when ENV == dev. Remove the webhook secret default and fail at startup if it is missing
+      outside dev.
+  [ ] Add rate limiting (slowapi, or a Redis token bucket), for example:
+        login 5/min per IP + per email, register 3/min per IP,
+        interview-token 3/hour per application, rescore 1/min, recompute 1/min.
+  [ ] Move auth to an httpOnly, Secure, SameSite=Lax cookie with a short access token
+      (10-15 min) plus a rotating refresh token stored hashed in the DB. Add a Redis jti
+      denylist for logout. Add CSRF protection once cookies are in use.
+  [ ] Add email verification and password reset (also listed in ../TODDO.txt) [S8].
+  [ ] Pin API dependencies (uv lock / pip-tools). Move pytest out of the prod image [S15].
+  [ ] Restrict CORS methods and headers. Add security headers (CSP, X-Frame-Options,
+      HSTS) [S12, S13].
+
+
+----------------------------------------------------------------------
+3. SHIP AND OPERATE IT: CI + FULL-STACK DEPLOY + OBSERVABILITY   Effort: ~1 week
+----------------------------------------------------------------------
+Problems found in code:
+  [T1] No CI at all (no .github/ folder).
+  [T2/T3] 2 agent tests are stale and fail. Dev dependencies (fakeredis, pytest-asyncio)
+       are not declared, so a fresh clone can't run the tests.
+  [D1] Tests use create_all, so Alembic migrations are never tested.
+  [P1] docker-compose.yml runs only postgres, redis and livekit. The api, worker, agent
+       and web each need their own terminal. There is no web Dockerfile.
+  [R13] /health always returns 200, even when the DB or Redis is down.
+  [O1/O2] Logs are unstructured, with no request id and no error tracking. Nothing
+       follows one interview across the API, agent and worker.
+
+TODO:
+  [ ] Fix the 2 stale tests. Write real requirements-dev.txt files for api/ and agent/.
+  [ ] Add a GitHub Actions workflow:
+        api   -> postgres:16 + redis:7 service containers, alembic upgrade head,
+                 alembic check (no model drift), pytest
+        agent -> pytest
+        web   -> npm ci && npm run lint && npm run build
+      Make it required before merge.
+  [ ] Add api, worker (same image, python -m app.worker), agent, web and a one-shot
+      migrate service to docker-compose.yml with healthcheck-based depends_on.
+      Then `docker compose up` starts the whole platform.
+  [ ] Dockerfiles: multi-stage build, non-root USER, HEALTHCHECK [P2].
+  [ ] Split health into /livez (process up) and /readyz (DB + Redis, 503 on failure).
+  [ ] JSON logging (structlog) with a request-id middleware. Carry application_id / room /
+      session_id through API, agent and worker logs. Add Sentry with PII scrubbing.
+  [ ] Basic metrics: scoring queue depth, report failure rate, interviews
+      started/completed/abandoned, voice turn latency (EOU, LLM TTFT, TTS TTFB) [V1, O3].
+
+
+----------------------------------------------------------------------
+NEXT AFTER THESE 3 (not in the top 3, but next in line)
+----------------------------------------------------------------------
+  - Consent screen + mic-check lobby before the interview (AI disclosure, legal) [V2, U4]
+  - LLM/STT fallback to a second vendor so one provider outage doesn't end every call [R11]
+  - UI for the hiring flow (shortlist, reject, offer, notifications), now API-only [U1]
+  - Simulated-candidate evals and a scoring-consistency golden set [T5, T6]
+  - Move plan generation off FastAPI BackgroundTasks onto the worker queue [R6]
+  - Object storage (S3/GCS) for resumes so the API can run as multiple replicas [S11, P6]
